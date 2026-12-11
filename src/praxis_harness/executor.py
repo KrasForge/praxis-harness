@@ -1,0 +1,154 @@
+"""Agent executor with hard cancel: the run task owns the model stream and every sandbox child."""
+
+import asyncio
+import json
+from collections.abc import Callable
+from typing import Any
+
+from praxis.executors.features import ExecutorFeatures
+from praxis.executors.outcomes import Outcome, OutcomeStatus
+from praxis.executors.protocol import Checkpoint, CheckpointResult, ControlResult, ExecutionRequest
+from praxis.workspaces.local import LocalWorkspaces
+from praxis.workspaces.protocol import WorkspaceHandle
+
+from praxis_harness.fence import Fence, FenceRevoked
+from praxis_harness.model import Model
+from praxis_harness.sandbox import Sandbox
+from praxis_harness.tools import TOOL_SCHEMAS, ToolError, WorkspaceTools
+
+SYSTEM_PROMPT = ("You are a Praxis worker. Complete the objective using the workspace tools. "
+                 "Work only inside the staging workspace; your result is verified independently before it is committed.")
+CANCEL_GRACE_S = 0.2
+
+
+def _loop_running() -> bool:
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return False
+    return True
+
+
+class AgentExecutor:
+    """Praxis ``Executor`` running a tool-using model loop inside the staging Workspace.
+
+    Advertises ``cancel``, ``streaming`` and ``isolation``. ``cancel`` SIGKILLs every Bubblewrap
+    child and cancels the run task, which aborts the in-flight model request; it returns once the
+    task has finished or ``CANCEL_GRACE_S`` has passed. Fence revocation cancels every attempt.
+    """
+
+    name = "harness"
+
+    def __init__(self, workspaces: LocalWorkspaces, fence: Fence, model_for: Callable[[ExecutionRequest], Model | None],
+                 *, max_turns: int = 32, max_output: int = 64 * 1024,
+                 sandbox_for: Callable[[ExecutionRequest, Any], Sandbox] | None = None):
+        self.workspaces = workspaces
+        self.fence = fence
+        self.model_for = model_for
+        self.max_turns = max_turns
+        self.max_output = max_output
+        self.sandbox_for = sandbox_for or (lambda request, path: Sandbox(path, network=False))
+        self.requests: dict[str, ExecutionRequest] = {}
+        self.tasks: dict[str, asyncio.Task[Outcome]] = {}
+        self.sandboxes: dict[str, Sandbox] = {}
+        self.cancelled: set[str] = set()
+        fence.on_revoke(self._revoked)
+
+    @property
+    def descriptor(self) -> ExecutorFeatures:
+        return ExecutorFeatures(self.name, frozenset({"cancel", "streaming", "isolation"}))
+
+    async def start(self, request: ExecutionRequest) -> ControlResult:
+        if request.attempt_id in self.requests:
+            same = self.requests[request.attempt_id] == request
+            return ControlResult(True, same, "duplicate" if same else "identity_conflict")
+        if self.fence.revoked:
+            return ControlResult(True, False, "worker_fenced")
+        handle = WorkspaceHandle(request.workspace_id, request.process_id, "local")
+        path = self.workspaces.path_for(handle, request.process_id)
+        if request.workspace_path.resolve() != path:
+            return ControlResult(True, False, "workspace_mismatch")
+        model = self.model_for(request)
+        if model is None:
+            return ControlResult(True, False, "model_unavailable")
+        try:
+            sandbox = self.sandbox_for(request, path)
+            sandbox.command(["true"])  # fail closed when Bubblewrap is unavailable
+        except ValueError:
+            return ControlResult(True, False, "isolation_unavailable")
+        self.requests[request.attempt_id] = request
+        self.sandboxes[request.attempt_id] = sandbox
+        tools = WorkspaceTools(path, sandbox, self.fence)
+        self.tasks[request.attempt_id] = asyncio.create_task(self._run(request, model, tools))
+        return ControlResult(True, True, "started")
+
+    async def _run(self, request: ExecutionRequest, model: Model, tools: WorkspaceTools) -> Outcome:
+        messages: list[dict[str, Any]] = [{"role": "user", "content": json.dumps(
+            {"objective": request.spec.objective, "inputs": request.spec.inputs}, sort_keys=True)}]
+        try:
+            for _ in range(self.max_turns):
+                self.fence.check()
+                turn = await model.complete(SYSTEM_PROMPT, TOOL_SCHEMAS, messages)
+                messages.append({"role": "assistant", "content": turn.text,
+                                 "tool_calls": [{"call_id": c.call_id, "name": c.name, "arguments": c.arguments}
+                                                for c in turn.tool_calls]})
+                if not turn.tool_calls:
+                    return Outcome(OutcomeStatus.COMPLETED, "harness_completed", stdout=turn.text[: self.max_output])
+                for call in turn.tool_calls:
+                    try:
+                        content = await tools.call(call.name, call.arguments)
+                    except ToolError as exc:
+                        content = json.dumps({"error": exc.code})
+                    messages.append({"role": "tool", "call_id": call.call_id, "name": call.name, "content": content})
+            return Outcome(OutcomeStatus.PARTIAL, "harness_turn_limit")
+        except FenceRevoked as exc:
+            return Outcome(OutcomeStatus.PARTIAL, "worker_fenced", stderr=exc.reason)
+        except asyncio.CancelledError:
+            tools.sandbox.kill_all()
+            if self.fence.revoked:
+                return Outcome(OutcomeStatus.PARTIAL, "worker_fenced", stderr=self.fence.reason or "")
+            return Outcome(OutcomeStatus.CANCELLED, "harness_cancelled")
+        except Exception:
+            tools.sandbox.kill_all()
+            return Outcome(OutcomeStatus.UNAVAILABLE, "harness_model_error", retryable=True)
+
+    async def collect_result(self, attempt_id: str) -> Outcome:
+        task = self.tasks.get(attempt_id)
+        if task is None:
+            return Outcome(OutcomeStatus.UNAVAILABLE, "attempt_not_found")
+        return await asyncio.shield(task)
+
+    async def cancel(self, attempt_id: str) -> ControlResult:
+        task = self.tasks.get(attempt_id)
+        if task is None:
+            return ControlResult(True, False, "attempt_not_found")
+        if task.done():
+            return ControlResult(True, False, "already_terminal")
+        self.cancelled.add(attempt_id)
+        self._abort(attempt_id)
+        await asyncio.wait({task}, timeout=CANCEL_GRACE_S)
+        return ControlResult(True, True, "cancelled")
+
+    def _abort(self, attempt_id: str) -> None:
+        self.sandboxes[attempt_id].kill_all()
+        self.tasks[attempt_id].cancel()
+
+    def _revoked(self, reason: str) -> None:
+        current = asyncio.current_task() if _loop_running() else None
+        for attempt_id, task in self.tasks.items():
+            if task.done():
+                continue
+            if task is current:
+                # Revoked from inside this run: its next fence check ends it with worker_fenced.
+                self.sandboxes[attempt_id].kill_all()
+            else:
+                self._abort(attempt_id)
+
+    async def signal(self, attempt_id: str, signal: str) -> ControlResult:
+        return ControlResult(False, False, "signal_unavailable")
+
+    async def checkpoint(self, attempt_id: str) -> CheckpointResult:
+        return CheckpointResult(ControlResult(False, False, "checkpoint_unavailable"))
+
+    async def restore(self, request: ExecutionRequest, checkpoint: Checkpoint) -> ControlResult:
+        return ControlResult(False, False, "restore_unavailable")

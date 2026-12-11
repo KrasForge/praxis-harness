@@ -1,0 +1,18 @@
+# praxis-harness worker. Secrets come from the environment, never from this file.
+worker_id = "harness-1"
+data_dir = "/var/lib/praxis-harness"
+registry_url = "https://praxis-host.internal:8443"   # Praxis RegistryRPC endpoint
+registry_token_env = "PRAXIS_HARNESS_REGISTRY_TOKEN"  # worker -> registry bearer
+kernel_token_env = "PRAXIS_HARNESS_KERNEL_TOKEN"      # kernel -> worker bearer
+capacity = 1
+heartbeat_seconds = 5
+lease_seconds = 30
+
+[server]
+host = "127.0.0.1"
+port = 8710
+# A non-loopback listener requires mutual TLS:
+# host = "0.0.0.0"
+# tls_certfile = "/etc/praxis-harness/worker.crt"
+# tls_keyfile = "/etc/praxis-harness/worker.key"
+# tls_client_ca = "/etc/praxis-harness/kernel-ca.crt"
