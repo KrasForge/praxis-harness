@@ -15,7 +15,7 @@ It is a separate repository so that Praxis keeps zero runtime dependencies outsi
 - **HARNESS-03:** Authority-filtered 8-tool MCP meta-bridge with a workspace spill for large results.
 - **HARNESS-04:** disposable subagent delegation through child ProcessSpec submission.
 
-See the [issues](https://github.com/KrasForge/praxis-harness/issues) for scope and acceptance criteria.
+The architecture and phased plan are in [docs/ROADMAP.md](docs/ROADMAP.md); see the [issues](https://github.com/KrasForge/praxis-harness/issues) for scope and acceptance criteria.
 
 ## Related repositories
 
