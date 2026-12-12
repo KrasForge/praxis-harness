@@ -13,16 +13,17 @@ dependencies = [
     "praxis-runtime",
     "httpx>=0.28,<1",
     "uvicorn>=0.34,<1",
+    "mcp>=1.20,<2",
 ]
 
 [project.scripts]
 praxis-harness = "praxis_harness.cli:main"
 
 [tool.uv.sources]
-praxis-runtime = { git = "https://github.com/KrasForge/Praxis.git", rev = "04a430098cbb2050f850425be05e205d498ffd9c" }
+praxis-runtime = { git = "https://github.com/KrasForge/Praxis.git", rev = "066b912e149ddce1d06250fb1704f1579eeddf01" }
 
 [dependency-groups]
-dev = ["pytest==9.0.3", "ruff==0.13.0", "mypy==1.18.1"]
+dev = ["pytest==9.0.3", "ruff==0.13.0", "mypy==1.18.1", "tiktoken>=0.12,<1"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/praxis_harness"]

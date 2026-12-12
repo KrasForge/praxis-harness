@@ -34,3 +34,22 @@ api_key_env = "ANTHROPIC_API_KEY"
 # kind = "openai_chat"
 # base_url = "http://127.0.0.1:8000/v1"
 # max_tokens_field = "max_tokens"
+
+# Downstream MCP servers for the meta-bridge. A process reaches a tool only through a Praxis
+# executor grant with scope "mcp:<server>/<tool>", "mcp:<server>" or "*".
+[mcp.noesis-catalog]              # discovery for every Noesis server (catalog_search / catalog_schema)
+transport = "http"
+url = "http://127.0.0.1:8101/mcp"
+bearer_env = "NOESIS_MCP_TOKEN"
+discovery = "catalog"
+
+[mcp.noesis]                      # default gateway, used by noesis_gateway
+transport = "http"
+url = "http://127.0.0.1:8100/mcp"
+bearer_env = "NOESIS_MCP_TOKEN"
+discovery = "none"
+
+# [mcp.modulo]                    # read + draft-only (MODULO-03)
+# transport = "stdio"
+# command = ["python", "-m", "tools.modulo_mcp.server"]
+# discovery = "live"

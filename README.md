@@ -49,11 +49,21 @@ A process picks its model with `metadata.harness.model = "<provider>/<model id>"
 
 `tests/test_live.py` checks the >85% cached-input ratio over 10+ turns against a real provider and is opt-in: `PRAXIS_HARNESS_LIVE=1 ANTHROPIC_API_KEY=… uv run pytest -m live -s`.
 
+## Meta-bridge (HARNESS-03)
+
+The model always sees the same 8 tools (587 tokens, cl100k): `workspace_exec`, `workspace_fs`, `noesis_gateway`, `discover_capabilities`, `invoke_capability`, `attach_evidence`, `stage_effect`, `delegate_subprocess`. Their schemas are part of the frozen prefix, so connecting more servers never changes them.
+
+- **Discovery and invocation:** downstream MCP servers are `[mcp.<name>]` connectors over streamable HTTP or stdio. `discover_capabilities` searches them: a Noesis catalog through `catalog_search` (NOESIS-03), other servers through their own `tools/list`. It returns compact rows; with `server` and `tool` it returns one input schema. `invoke_capability` calls a tool by name.
+- **Authority:** the kernel's grant view (Praxis `authority_json`) decides. A tool is reachable only through an `executor` grant with action `execute` and scope `mcp:<server>/<tool>`, `mcp:<server>` or `*`. Ungranted tools never appear in discovery, and invoking one fails with `capability_not_granted` before any connection opens.
+- **Spill:** a result over 2 KiB is written to `.praxis/artifacts/<sha256>.json` in the staging Workspace. The model gets `{path, sha256, byte_size, schema_summary, head_preview}` instead.
+- **Records the kernel reads after verification:** `stage_effect` writes a `praxis.effect-proposal` v1 document to `.praxis/effects/`, validated with Praxis's own parser (ADR 0001). `attach_evidence` writes a claim with its citation locators to `.praxis/evidence/`. Praxis keeps everything under `.praxis/` out of canonical publication.
+- **Network:** `workspace_exec` gets the network only for a `network:connect` grant with scope `*`. Bubblewrap can't restrict it to one host, so a host-scoped grant stays closed.
+- **Usage:** each turn reports `tokens`, `tool_calls`, `cache_read_input_tokens` and `cache_creation_input_tokens` to the kernel as `worker.usage` events, so they land in `ProcessResult.usage` and count against budgets. The executor advertises `resource_reporting`.
+
 Not yet in this version:
 
-- **Usage stays on the worker.** Praxis accepts only its fixed usage keys and has no path from a remote worker to `ProcessResult.usage`, so the cache counters are kept per attempt on the worker until the Praxis worker-channel change.
-- **Network always off.** A remote worker can't see a process's Praxis grants yet, so `workspace_exec` never gets the network (fails closed). That needs a Praxis change, which also blocks HARNESS-03's authority filtering.
-- **No checkpoint.** The executor advertises `cancel`, not `checkpoint`; Praxis's `RemoteExecutor` only passes `cancel` through.
+- **No delegation.** `delegate_subprocess` answers `delegation_unavailable` until HARNESS-04 adds kernel-side child processes.
+- **No checkpoint.** The executor advertises `cancel`, not `checkpoint`.
 
 ## Related repositories
 

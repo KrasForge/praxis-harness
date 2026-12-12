@@ -56,7 +56,7 @@ def test_handshake_advertises_cancel_streaming_isolation_and_runs_end_to_end(tmp
     outcome, path, adapter = asyncio.run(go())
     advertised = heartbeats.available()["harness-1"]
     assert advertised.executors[0].name == "harness"
-    assert advertised.executors[0].features == {"cancel", "streaming", "isolation"}
+    assert advertised.executors[0].features == {"cancel", "streaming", "isolation", "resource_reporting"}
     assert "cancel" in advertised.features
     assert adapter.descriptor.features >= {"cancel", "streaming"}
     assert outcome.status == OutcomeStatus.COMPLETED and outcome.stdout == "wrote result.txt"
@@ -112,3 +112,50 @@ def test_a_superseded_generation_cannot_publish(tmp_path):
     assert outcome.status == OutcomeStatus.PARTIAL and outcome.reason == "remote_generation_fenced"
     assert not (path / "result.txt").exists()
     assert "harness-1" not in available or available["harness-1"].capacity == 0
+
+
+def test_bridge_results_spill_and_usage_reaches_the_kernel(tmp_path):
+    import json as _json
+    import sys as _sys
+    from pathlib import Path as _Path
+
+    from praxis.kernel.authority import Authority
+    from praxis.kernel.capabilities import Resource
+    from praxis.kernel.usage import UsageLedger
+
+    from praxis_harness.bridge import Connector
+
+    fixture = str(_Path(__file__).parent / "fixtures" / "fake_mcp.py")
+    log = tmp_path / "calls.log"
+    connector = Connector("noesis-knowledge-engine", "stdio", discovery="none",
+                          command=(_sys.executable, fixture, "server", "noesis-knowledge-engine", str(log)))
+    usage = {"input_tokens": 50, "output_tokens": 5, "cache_read_input_tokens": 4000, "cache_creation_input_tokens": 10}
+    model = ScriptedModel([
+        ModelTurn(tool_calls=(ToolCall("1", "invoke_capability", {"server": "noesis-knowledge-engine",
+                                                                   "tool": "big_table", "arguments": {}}),), usage=usage),
+        ModelTurn(text="summarized the table", usage=usage)])
+    _, _, transport = registry(tmp_path)
+    worker = HarnessWorker("harness-1", tmp_path / "worker", transport, "kernel", lambda request: model,
+                           heartbeat_seconds=0.05, lease_seconds=1, connectors={connector.name: connector})
+    authority = Authority()
+    authority.configure_process("p")
+    authority.issue("p", Resource.EXECUTOR, frozenset({"execute"}), "mcp:noesis-knowledge-engine")
+    ledger = UsageLedger([])
+    ledger.register("p")
+
+    async def go():
+        registered = await worker.register()
+        adapter, request, path = kernel_side(tmp_path, registered, worker.app())
+        adapter.authority_view = authority.view
+        adapter.usage_sink = lambda process_id, attempt_id, usage_id, values: ledger.record(
+            process_id, attempt_id, usage_id, values)
+        await adapter.start(request)
+        return await adapter.collect_result("a"), path
+    outcome, path = asyncio.run(go())
+    assert outcome.status == OutcomeStatus.COMPLETED
+    tool_message = model.calls[1][-1]
+    handle = _json.loads(tool_message["content"])
+    assert handle["path"].startswith(".praxis/artifacts/") and len(tool_message["content"]) < 2048
+    assert (path / handle["path"]).is_file()           # the spill came back with the workspace bundle
+    assert ledger.total("p") == {"tokens": 2 * 4065, "tool_calls": 1,
+                                 "cache_read_input_tokens": 8000, "cache_creation_input_tokens": 20}

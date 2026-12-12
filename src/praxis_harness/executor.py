@@ -11,6 +11,8 @@ from praxis.executors.protocol import Checkpoint, CheckpointResult, ControlResul
 from praxis.workspaces.local import LocalWorkspaces
 from praxis.workspaces.protocol import WorkspaceHandle
 
+from praxis_harness.authority import GrantView
+from praxis_harness.bridge import Bridge, Connector
 from praxis_harness.fence import Fence, FenceRevoked
 from praxis_harness.model import Model
 from praxis_harness.prefix import PrefixMutation
@@ -42,13 +44,17 @@ class AgentExecutor:
 
     def __init__(self, workspaces: LocalWorkspaces, fence: Fence, model_for: Callable[[ExecutionRequest], Model | None],
                  *, max_turns: int = 32, max_output: int = 64 * 1024,
-                 sandbox_for: Callable[[ExecutionRequest, Any], Sandbox] | None = None):
+                 sandbox_for: Callable[[ExecutionRequest, Any], Sandbox] | None = None,
+                 connectors: dict[str, Connector] | None = None):
         self.workspaces = workspaces
         self.fence = fence
         self.model_for = model_for
         self.max_turns = max_turns
         self.max_output = max_output
-        self.sandbox_for = sandbox_for or (lambda request, path: Sandbox(path, network=False))
+        self.sandbox_for = sandbox_for or (lambda request, path: Sandbox(
+            path, network=GrantView.from_json(request.authority_json).allows_network()))
+        self.connectors = dict(connectors or {})
+        self.reporter: Callable[[str, str, dict[str, int]], None] | None = None
         self.requests: dict[str, ExecutionRequest] = {}
         self.tasks: dict[str, asyncio.Task[Outcome]] = {}
         self.sandboxes: dict[str, Sandbox] = {}
@@ -58,7 +64,11 @@ class AgentExecutor:
 
     @property
     def descriptor(self) -> ExecutorFeatures:
-        return ExecutorFeatures(self.name, frozenset({"cancel", "streaming", "isolation"}))
+        return ExecutorFeatures(self.name, frozenset({"cancel", "streaming", "isolation", "resource_reporting"}))
+
+    def bind_usage_reporter(self, reporter: Callable[[str, str, dict[str, int]], None]) -> None:
+        """Praxis ``UsageReporting``: per-turn usage goes to the kernel as ``worker.usage`` events."""
+        self.reporter = reporter
 
     async def start(self, request: ExecutionRequest) -> ControlResult:
         if request.attempt_id in self.requests:
@@ -70,6 +80,10 @@ class AgentExecutor:
         path = self.workspaces.path_for(handle, request.process_id)
         if request.workspace_path.resolve() != path:
             return ControlResult(True, False, "workspace_mismatch")
+        try:
+            grants = GrantView.from_json(request.authority_json)
+        except ValueError:
+            return ControlResult(True, False, "invalid_authority_view")
         model = self.model_for(request)
         if model is None:
             return ControlResult(True, False, "model_unavailable")
@@ -80,7 +94,8 @@ class AgentExecutor:
             return ControlResult(True, False, "isolation_unavailable")
         self.requests[request.attempt_id] = request
         self.sandboxes[request.attempt_id] = sandbox
-        tools = WorkspaceTools(path, sandbox, self.fence)
+        bridge = Bridge(self.connectors, grants, path, self.fence) if self.connectors else None
+        tools = WorkspaceTools(path, sandbox, self.fence, bridge)
         self.tasks[request.attempt_id] = asyncio.create_task(self._run(request, model, tools))
         return ControlResult(True, True, "started")
 
@@ -92,6 +107,7 @@ class AgentExecutor:
                 self.fence.check()
                 turn = await model.complete(SYSTEM_PROMPT, TOOL_SCHEMAS, messages)
                 self.usage.setdefault(request.attempt_id, []).append(dict(turn.usage))
+                self._report(request.attempt_id, turn.usage, len(turn.tool_calls))
                 messages.append({"role": "assistant", "content": turn.text,
                                  "tool_calls": [{"call_id": c.call_id, "name": c.name, "arguments": c.arguments}
                                                 for c in turn.tool_calls]})
@@ -117,6 +133,25 @@ class AgentExecutor:
         except Exception:
             tools.sandbox.kill_all()
             return Outcome(OutcomeStatus.UNAVAILABLE, "harness_model_error", retryable=True)
+        finally:
+            if tools.bridge is not None:
+                try:
+                    await tools.bridge.aclose()
+                except BaseException:  # noqa: BLE001 - closing must not mask the outcome
+                    pass
+
+    def _report(self, attempt_id: str, usage: dict[str, int], tool_calls: int) -> None:
+        if self.reporter is None:
+            return
+        cache_read = usage.get("cache_read_input_tokens", 0)
+        cache_write = usage.get("cache_creation_input_tokens", 0)
+        values = {"tokens": usage.get("input_tokens", 0) + usage.get("output_tokens", 0) + cache_read + cache_write,
+                  "tool_calls": tool_calls, "cache_read_input_tokens": cache_read,
+                  "cache_creation_input_tokens": cache_write}
+        try:
+            self.reporter(attempt_id, f"turn-{len(self.usage[attempt_id])}", values)
+        except ValueError:
+            pass  # not running under a Praxis worker node (or already terminal)
 
     def cache_summary(self, attempt_id: str) -> dict[str, int]:
         """Summed provider usage for an attempt, in the four normalized keys."""

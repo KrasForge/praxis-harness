@@ -12,6 +12,7 @@ from typing import Any
 
 from praxis.transport.http import HTTPTransport
 
+from praxis_harness.bridge import Connector
 from praxis_harness.providers.registry import ProviderConfig, model_factory
 from praxis_harness.sandbox import Sandbox
 from praxis_harness.worker import HarnessWorker
@@ -35,6 +36,7 @@ class WorkerConfig:
     tls_client_ca: str | None = None
     default_model: str | None = None
     providers: tuple[ProviderConfig, ...] = ()
+    connectors: tuple[Connector, ...] = ()
 
 
 def load_config(path: Path, environ: dict[str, str] | None = None) -> WorkerConfig:
@@ -54,11 +56,19 @@ def load_config(path: Path, environ: dict[str, str] | None = None) -> WorkerConf
         if not isinstance(variable, str) or not env.get(variable):
             raise ValueError(f"{name}_env must name a set environment variable")
         secrets[name] = env[variable]
+    connectors = []
+    for name, entry in raw.pop("mcp", {}).items():
+        entry = dict(entry)
+        bearer_env = entry.pop("bearer_env", None)
+        if bearer_env is not None and not env.get(bearer_env):
+            raise ValueError(f"mcp.{name}.bearer_env names an unset variable")
+        command = tuple(entry.pop("command", ()))
+        connectors.append(Connector(name, bearer=env.get(bearer_env) if bearer_env else None, command=command, **entry))
     unknown = set(raw) - {"worker_id", "data_dir", "registry_url", "capacity", "locality",
                           "heartbeat_seconds", "lease_seconds", "default_model"}
     if unknown:
         raise ValueError(f"unknown settings: {sorted(unknown)}")
-    return WorkerConfig(data_dir=Path(raw.pop("data_dir")), **raw, **secrets, providers=tuple(providers),
+    return WorkerConfig(data_dir=Path(raw.pop("data_dir")), **raw, **secrets, providers=tuple(providers), connectors=tuple(connectors),
                         **{k: server[k] for k in ("host", "port", "tls_certfile", "tls_keyfile", "tls_client_ca")
                            if k in server})
 
@@ -85,7 +95,8 @@ async def serve(config: WorkerConfig) -> None:
     models = model_factory({p.name: p for p in config.providers}, config.default_model)
     worker = HarnessWorker(config.worker_id, config.data_dir, registry, config.kernel_token, models,
                            capacity=config.capacity, locality=config.locality,
-                           heartbeat_seconds=config.heartbeat_seconds, lease_seconds=config.lease_seconds)
+                           heartbeat_seconds=config.heartbeat_seconds, lease_seconds=config.lease_seconds,
+                           connectors={c.name: c for c in config.connectors})
     registered = await worker.register()
     print(f"registered {registered.worker_id} generation {registered.generation}", file=sys.stderr)
     worker.start_heartbeats()
