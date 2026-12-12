@@ -7,6 +7,7 @@ kernel_token_env = "PRAXIS_HARNESS_KERNEL_TOKEN"      # kernel -> worker bearer
 capacity = 1
 heartbeat_seconds = 5
 lease_seconds = 30
+default_model = "anthropic/claude-sonnet-5-5"
 
 [server]
 host = "127.0.0.1"
@@ -16,3 +17,20 @@ port = 8710
 # tls_certfile = "/etc/praxis-harness/worker.crt"
 # tls_keyfile = "/etc/praxis-harness/worker.key"
 # tls_client_ca = "/etc/praxis-harness/kernel-ca.crt"
+
+# Model providers. A process picks one with metadata.harness.model = "<provider>/<model id>",
+# otherwise default_model applies. Keys come from the environment.
+[providers.anthropic]
+kind = "anthropic"
+api_key_env = "ANTHROPIC_API_KEY"
+
+# [providers.deepseek]
+# kind = "openai_chat"
+# base_url = "https://api.deepseek.com"
+# api_key_env = "DEEPSEEK_API_KEY"
+# max_tokens_field = "max_tokens"
+#
+# [providers.local]            # vLLM / llama.cpp server
+# kind = "openai_chat"
+# base_url = "http://127.0.0.1:8000/v1"
+# max_tokens_field = "max_tokens"

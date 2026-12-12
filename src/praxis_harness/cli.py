@@ -12,6 +12,7 @@ from typing import Any
 
 from praxis.transport.http import HTTPTransport
 
+from praxis_harness.providers.registry import ProviderConfig, model_factory
 from praxis_harness.sandbox import Sandbox
 from praxis_harness.worker import HarnessWorker
 
@@ -32,12 +33,21 @@ class WorkerConfig:
     tls_certfile: str | None = None
     tls_keyfile: str | None = None
     tls_client_ca: str | None = None
+    default_model: str | None = None
+    providers: tuple[ProviderConfig, ...] = ()
 
 
 def load_config(path: Path, environ: dict[str, str] | None = None) -> WorkerConfig:
     env = dict(os.environ) if environ is None else environ
     raw: dict[str, Any] = tomllib.loads(path.read_text())
     server = raw.pop("server", {})
+    providers = []
+    for name, entry in raw.pop("providers", {}).items():
+        entry = dict(entry)
+        key_env = entry.pop("api_key_env", None)
+        if key_env is not None and not env.get(key_env):
+            raise ValueError(f"providers.{name}.api_key_env names an unset variable")
+        providers.append(ProviderConfig(name, api_key=env.get(key_env) if key_env else None, **entry))
     secrets: dict[str, Any] = {}
     for name in ("registry_token", "kernel_token"):
         variable = raw.pop(f"{name}_env", None)
@@ -45,10 +55,10 @@ def load_config(path: Path, environ: dict[str, str] | None = None) -> WorkerConf
             raise ValueError(f"{name}_env must name a set environment variable")
         secrets[name] = env[variable]
     unknown = set(raw) - {"worker_id", "data_dir", "registry_url", "capacity", "locality",
-                          "heartbeat_seconds", "lease_seconds"}
+                          "heartbeat_seconds", "lease_seconds", "default_model"}
     if unknown:
         raise ValueError(f"unknown settings: {sorted(unknown)}")
-    return WorkerConfig(data_dir=Path(raw.pop("data_dir")), **raw, **secrets,
+    return WorkerConfig(data_dir=Path(raw.pop("data_dir")), **raw, **secrets, providers=tuple(providers),
                         **{k: server[k] for k in ("host", "port", "tls_certfile", "tls_keyfile", "tls_client_ca")
                            if k in server})
 
@@ -72,8 +82,8 @@ async def serve(config: WorkerConfig) -> None:
     import uvicorn
 
     registry = HTTPTransport(config.registry_url, headers={"Authorization": f"Bearer {config.registry_token}"})
-    # Model providers arrive with HARNESS-02; until then every dispatch is refused as model_unavailable.
-    worker = HarnessWorker(config.worker_id, config.data_dir, registry, config.kernel_token, lambda request: None,
+    models = model_factory({p.name: p for p in config.providers}, config.default_model)
+    worker = HarnessWorker(config.worker_id, config.data_dir, registry, config.kernel_token, models,
                            capacity=config.capacity, locality=config.locality,
                            heartbeat_seconds=config.heartbeat_seconds, lease_seconds=config.lease_seconds)
     registered = await worker.register()

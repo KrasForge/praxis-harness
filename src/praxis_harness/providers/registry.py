@@ -1,0 +1,60 @@
+"""Build a provider model for a process from worker configuration and ``metadata.harness.model``."""
+
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from typing import Any
+
+from praxis.executors.protocol import ExecutionRequest
+
+from praxis_harness.model import Model
+from praxis_harness.providers.anthropic import AnthropicModel
+from praxis_harness.providers.gemini import GeminiModel
+from praxis_harness.providers.openai_chat import OpenAIChatModel
+
+KINDS = {"anthropic", "openai_chat", "gemini"}
+
+
+@dataclass(frozen=True)
+class ProviderConfig:
+    name: str
+    kind: str
+    api_key: str | None = None
+    base_url: str | None = None
+    max_tokens: int = 4096
+    max_tokens_field: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.kind not in KINDS:
+            raise ValueError(f"unknown provider kind: {self.kind}")
+        if self.kind != "openai_chat" and not self.api_key:
+            raise ValueError(f"provider {self.name} needs an API key")
+
+    def build(self, model: str) -> Model:
+        extra: dict[str, Any] = {"max_tokens": self.max_tokens}
+        if self.base_url:
+            extra["base_url"] = self.base_url
+        if self.kind == "anthropic":
+            assert self.api_key is not None
+            return AnthropicModel(model, self.api_key, **extra)
+        if self.kind == "gemini":
+            assert self.api_key is not None
+            return GeminiModel(model, self.api_key, **extra)
+        if self.max_tokens_field:
+            extra["max_tokens_field"] = self.max_tokens_field
+        return OpenAIChatModel(model, self.api_key, **extra)
+
+
+def model_factory(providers: Mapping[str, ProviderConfig],
+                  default_model: str | None) -> Callable[[ExecutionRequest], Model | None]:
+    """``metadata.harness.model`` (or the worker default) is ``"<provider>/<model id>"``."""
+
+    def model_for(request: ExecutionRequest) -> Model | None:
+        options = request.spec.metadata.get("harness", {})
+        name = options.get("model", default_model) if isinstance(options, dict) else None
+        if not isinstance(name, str) or "/" not in name:
+            return None
+        provider, model = name.split("/", 1)
+        config = providers.get(provider)
+        return None if config is None or not model else config.build(model)
+
+    return model_for
