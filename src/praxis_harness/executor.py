@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import Any
 
 from praxis.executors.features import ExecutorFeatures
@@ -55,6 +55,7 @@ class AgentExecutor:
             path, network=GrantView.from_json(request.authority_json).allows_network()))
         self.connectors = dict(connectors or {})
         self.reporter: Callable[[str, str, dict[str, int]], None] | None = None
+        self.requester: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
         self.requests: dict[str, ExecutionRequest] = {}
         self.tasks: dict[str, asyncio.Task[Outcome]] = {}
         self.sandboxes: dict[str, Sandbox] = {}
@@ -65,6 +66,10 @@ class AgentExecutor:
     @property
     def descriptor(self) -> ExecutorFeatures:
         return ExecutorFeatures(self.name, frozenset({"cancel", "streaming", "isolation", "resource_reporting"}))
+
+    def bind_kernel_requests(self, requester: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]) -> None:
+        """Praxis ``KernelRequests``: delegate_subprocess asks the kernel for a child process."""
+        self.requester = requester
 
     def bind_usage_reporter(self, reporter: Callable[[str, str, dict[str, int]], None]) -> None:
         """Praxis ``UsageReporting``: per-turn usage goes to the kernel as ``worker.usage`` events."""
@@ -95,7 +100,9 @@ class AgentExecutor:
         self.requests[request.attempt_id] = request
         self.sandboxes[request.attempt_id] = sandbox
         bridge = Bridge(self.connectors, grants, path, self.fence) if self.connectors else None
-        tools = WorkspaceTools(path, sandbox, self.fence, bridge)
+        async def delegate(arguments: dict[str, Any]) -> dict[str, Any]:
+            return await self._delegate(request.attempt_id, arguments)
+        tools = WorkspaceTools(path, sandbox, self.fence, bridge, delegate if self.requester else None)
         self.tasks[request.attempt_id] = asyncio.create_task(self._run(request, model, tools))
         return ControlResult(True, True, "started")
 
@@ -152,6 +159,28 @@ class AgentExecutor:
             self.reporter(attempt_id, f"turn-{len(self.usage[attempt_id])}", values)
         except ValueError:
             pass  # not running under a Praxis worker node (or already terminal)
+
+    async def _delegate(self, attempt_id: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Ask the kernel for a child process. Only the verified summary comes back to the transcript."""
+        assert self.requester is not None
+        objective, inputs = arguments.get("objective"), arguments.get("inputs", {})
+        if not isinstance(objective, str) or not objective.strip() or not isinstance(inputs, dict):
+            raise ToolError("invalid_delegation")
+        capabilities = []
+        for raw in arguments.get("capabilities", []):
+            parts = raw.split(":", 2) if isinstance(raw, str) else []
+            if len(parts) != 3 or not all(parts):
+                raise ToolError("invalid_capability")  # "<resource>:<action[,action]>:<scope>"
+            capabilities.append({"resource": parts[0], "actions": parts[1].split(","), "scope": parts[2]})
+        self.fence.check()
+        reply = await self.requester(attempt_id, "spawn", {
+            "objective": objective, "inputs": inputs, "capabilities": capabilities,
+            "budget_fraction": arguments.get("budget_fraction", 0.25)})
+        if "error" in reply:
+            raise ToolError(str(reply["error"]))
+        keep = ("child_id", "state", "approved", "summary", "artifacts") if reply.get("approved") else \
+            ("child_id", "state", "approved", "reason")
+        return {key: reply[key] for key in keep if key in reply}
 
     def cache_summary(self, attempt_id: str) -> dict[str, int]:
         """Summed provider usage for an attempt, in the four normalized keys."""
