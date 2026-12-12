@@ -60,3 +60,16 @@ def _in_group(pgid: int):
                 continue
             if int(fields[2]) == pgid and fields[0] != "Z":
                 yield int(entry)
+
+
+def test_the_worker_environment_never_reaches_the_sandbox(tmp_path, monkeypatch):
+    monkeypatch.setenv("PRAXIS_HARNESS_KERNEL_TOKEN", "kernel-secret")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-secret")
+
+    async def go():
+        return await Sandbox(tmp_path, environment={"GRANTED": "yes"}).run(["env"])
+    result = asyncio.run(go())
+    assert result.exit_code == 0
+    variables = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
+    assert "kernel-secret" not in result.stdout and "sk-ant-secret" not in result.stdout
+    assert variables["GRANTED"] == "yes" and variables["HOME"] == "/tmp"

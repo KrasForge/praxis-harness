@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -59,11 +60,13 @@ class ToolError(ValueError):
 
 
 class WorkspaceTools:
-    def __init__(self, workspace: Path, sandbox: Sandbox, fence: Fence, bridge: Bridge | None = None):
+    def __init__(self, workspace: Path, sandbox: Sandbox, fence: Fence, bridge: Bridge | None = None,
+                 delegate: Callable[[dict[str, Any]], Awaitable[dict[str, Any]]] | None = None):
         self.workspace = workspace.resolve()
         self.sandbox = sandbox
         self.fence = fence
         self.bridge = bridge
+        self.delegate = delegate
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
         self.fence.check()
@@ -80,7 +83,9 @@ class WorkspaceTools:
                 return json.dumps(stage_effect(self.workspace, self.fence, arguments.get("key"),
                                                arguments.get("kind"), arguments.get("target"), arguments.get("payload")))
             if name == "delegate_subprocess":
-                raise ToolError("delegation_unavailable")
+                if self.delegate is None:
+                    raise ToolError("delegation_unavailable")
+                return json.dumps(await self.delegate(arguments), ensure_ascii=False)
             if name in ("noesis_gateway", "discover_capabilities", "invoke_capability"):
                 return json.dumps(await self._bridge(name, arguments), ensure_ascii=False)
         except (BridgeError, RecordError) as exc:

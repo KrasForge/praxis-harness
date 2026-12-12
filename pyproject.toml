@@ -20,7 +20,7 @@ dependencies = [
 praxis-harness = "praxis_harness.cli:main"
 
 [tool.uv.sources]
-praxis-runtime = { git = "https://github.com/KrasForge/Praxis.git", rev = "066b912e149ddce1d06250fb1704f1579eeddf01" }
+praxis-runtime = { git = "https://github.com/KrasForge/Praxis.git", rev = "3ff4d7d3a330e835c4d32dca41962f311f7e04e8" }
 
 [dependency-groups]
 dev = ["pytest==9.0.3", "ruff==0.13.0", "mypy==1.18.1", "tiktoken>=0.12,<1"]

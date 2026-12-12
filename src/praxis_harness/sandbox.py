@@ -10,6 +10,11 @@ from pathlib import Path
 from praxis.executors.isolation import LinuxIsolation
 
 
+# The only variables a sandboxed command sees, plus explicitly granted secret bindings. The worker's
+# own environment (kernel/registry tokens, provider API keys) never crosses into the sandbox.
+BASE_ENV = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/tmp", "LANG": "C.UTF-8", "TMPDIR": "/tmp"}
+
+
 @dataclass(frozen=True)
 class ExecResult:
     exit_code: int | None
@@ -29,11 +34,12 @@ class Sandbox:
     """
 
     def __init__(self, workspace: Path, *, network: bool = False, isolation: LinuxIsolation | None = None,
-                 output_limit: int = 64 * 1024):
+                 output_limit: int = 64 * 1024, environment: dict[str, str] | None = None):
         self.workspace = workspace.resolve()
         self.network = network
         self.isolation = isolation or LinuxIsolation()
         self.output_limit = output_limit
+        self.environment = {**BASE_ENV, **(environment or {})}
         self._running: set[asyncio.subprocess.Process] = set()
 
     def command(self, argv: list[str]) -> list[str]:
@@ -47,7 +53,8 @@ class Sandbox:
     async def run(self, argv: list[str], *, timeout: float = 60.0, stdin: bytes | None = None) -> ExecResult:
         process = await asyncio.create_subprocess_exec(
             *self.command(argv), stdin=asyncio.subprocess.PIPE if stdin is not None else asyncio.subprocess.DEVNULL,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True,
+            env=dict(self.environment))
         self._running.add(process)
         try:
             try:

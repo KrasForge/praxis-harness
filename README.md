@@ -60,9 +60,18 @@ The model always sees the same 8 tools (587 tokens, cl100k): `workspace_exec`, `
 - **Network:** `workspace_exec` gets the network only for a `network:connect` grant with scope `*`. Bubblewrap can't restrict it to one host, so a host-scoped grant stays closed.
 - **Usage:** each turn reports `tokens`, `tool_calls`, `cache_read_input_tokens` and `cache_creation_input_tokens` to the kernel as `worker.usage` events, so they land in `ProcessResult.usage` and count against budgets. The executor advertises `resource_reporting`.
 
+## Delegation (HARNESS-04)
+
+`delegate_subprocess` asks the kernel for a child process, using Praxis worker requests and `ChildDelegation`. It never starts one locally. Capabilities are written as `<resource>:<action[,action]>:<scope>`, for example `network:connect:api.openalex.org`.
+
+- **Authority:** the kernel grants a capability only if it fits inside one of the parent's valid grants. Otherwise the call fails closed (`delegation_widens_authority`) and no child is created.
+- **Budget:** the child gets `budget_fraction` (at most 0.5, default 0.25) of the parent's remaining budget per limited resource.
+- **What comes back:** the parent's transcript receives only the verified result (`child_id`, `state`, `approved`, a summary of at most 400 words, artifact references). For an unverified child it gets only the state and reason.
+- **Lifetime:** if the parent's attempt ends first, the kernel cancels the child.
+- **Capacity:** the child is placed like any process, so give the worker a capacity of at least 2 for runs that delegate.
+
 Not yet in this version:
 
-- **No delegation.** `delegate_subprocess` answers `delegation_unavailable` until HARNESS-04 adds kernel-side child processes.
 - **No checkpoint.** The executor advertises `cancel`, not `checkpoint`.
 
 ## Related repositories
