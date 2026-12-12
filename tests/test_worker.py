@@ -1,4 +1,5 @@
 import asyncio
+import json
 
 from praxis.executors.outcomes import OutcomeStatus
 from praxis.executors.protocol import ExecutionRequest
@@ -159,3 +160,39 @@ def test_bridge_results_spill_and_usage_reaches_the_kernel(tmp_path):
     assert (path / handle["path"]).is_file()           # the spill came back with the workspace bundle
     assert ledger.total("p") == {"tokens": 2 * 4065, "tool_calls": 1,
                                  "cache_read_input_tokens": 8000, "cache_creation_input_tokens": 20}
+
+
+def test_granted_secrets_reach_the_sandbox_but_never_the_transcript(tmp_path):
+    from praxis.kernel.authority import Authority
+    from praxis.kernel.capabilities import Resource
+
+    from praxis_harness.secrets import EnvironmentSecrets
+
+    value = "ghp_live_0d9f8e7c6b5a"
+    model = ScriptedModel([
+        ModelTurn(tool_calls=(ToolCall("1", "workspace_exec", {"argv": ["printenv", "GITHUB_TOKEN"]}),
+                              ToolCall("2", "workspace_exec", {"argv": ["printenv", "DEPLOY_KEY"]}))),
+        ModelTurn(text="checked")])
+    _, _, transport = registry(tmp_path)
+    worker = HarnessWorker("harness-1", tmp_path / "worker", transport, "kernel", lambda request: model,
+                           heartbeat_seconds=0.05, lease_seconds=1,
+                           secret_provider=EnvironmentSecrets({"service/github": "GH", "service/deploy": "DK"},
+                                                              {"GH": value, "DK": "deploy-key-value"}),
+                           secret_bindings={"GITHUB_TOKEN": "service/github", "DEPLOY_KEY": "service/deploy"})
+    authority = Authority()
+    authority.configure_process("p")
+    authority.issue("p", Resource.SECRET, frozenset({"read"}), "service/github")
+
+    async def go():
+        registered = await worker.register()
+        adapter, request, _ = kernel_side(tmp_path, registered, worker.app())
+        adapter.authority_view = authority.view
+        await adapter.start(request)
+        return await adapter.collect_result("a"), adapter
+    outcome, adapter = asyncio.run(go())
+    granted, ungranted = (json.loads(m["content"]) for m in model.calls[1][-2:])
+    assert granted["exit_code"] == 0 and granted["stdout"].strip() == "[REDACTED]"   # usable, never shown
+    assert ungranted["exit_code"] == 1 and "deploy-key-value" not in json.dumps(model.calls)
+    assert value not in json.dumps(model.calls) and value not in json.dumps(
+        [json.loads(e.to_json()) for e in adapter.events])
+    assert outcome.status == OutcomeStatus.COMPLETED

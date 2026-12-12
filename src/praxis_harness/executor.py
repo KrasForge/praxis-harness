@@ -8,6 +8,7 @@ from typing import Any
 from praxis.executors.features import ExecutorFeatures
 from praxis.executors.outcomes import Outcome, OutcomeStatus
 from praxis.executors.protocol import Checkpoint, CheckpointResult, ControlResult, ExecutionRequest
+from praxis.observability.redaction import RedactionPolicy
 from praxis.workspaces.local import LocalWorkspaces
 from praxis.workspaces.protocol import WorkspaceHandle
 
@@ -45,14 +46,19 @@ class AgentExecutor:
     def __init__(self, workspaces: LocalWorkspaces, fence: Fence, model_for: Callable[[ExecutionRequest], Model | None],
                  *, max_turns: int = 32, max_output: int = 64 * 1024,
                  sandbox_for: Callable[[ExecutionRequest, Any], Sandbox] | None = None,
-                 connectors: dict[str, Connector] | None = None):
+                 connectors: dict[str, Connector] | None = None, secret_bindings: dict[str, str] | None = None,
+                 redaction: RedactionPolicy | None = None):
         self.workspaces = workspaces
         self.fence = fence
         self.model_for = model_for
         self.max_turns = max_turns
         self.max_output = max_output
+        self.secret_bindings = dict(secret_bindings or {})
+        self.redaction = redaction or RedactionPolicy()
+        self.secrets: Callable[[ExecutionRequest, dict[str, str]], dict[str, str]] | None = None
         self.sandbox_for = sandbox_for or (lambda request, path: Sandbox(
-            path, network=GrantView.from_json(request.authority_json).allows_network()))
+            path, network=GrantView.from_json(request.authority_json).allows_network(),
+            environment=self._secret_environment(request)))
         self.connectors = dict(connectors or {})
         self.reporter: Callable[[str, str, dict[str, int]], None] | None = None
         self.requester: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]] | None = None
@@ -66,6 +72,15 @@ class AgentExecutor:
     @property
     def descriptor(self) -> ExecutorFeatures:
         return ExecutorFeatures(self.name, frozenset({"cancel", "streaming", "isolation", "resource_reporting"}))
+
+    def bind_secrets(self, resolver: Callable[[ExecutionRequest, dict[str, str]], dict[str, str]]) -> None:
+        """Praxis ``SecretConsumer``: granted secrets reach sandboxed commands, nothing else."""
+        self.secrets = resolver
+
+    def _secret_environment(self, request: ExecutionRequest) -> dict[str, str]:
+        if self.secrets is None or not self.secret_bindings:
+            return {}
+        return self.secrets(request, self.secret_bindings)
 
     def bind_kernel_requests(self, requester: Callable[[str, str, dict[str, Any]], Awaitable[dict[str, Any]]]) -> None:
         """Praxis ``KernelRequests``: delegate_subprocess asks the kernel for a child process."""
@@ -95,8 +110,9 @@ class AgentExecutor:
         try:
             sandbox = self.sandbox_for(request, path)
             sandbox.command(["true"])  # fail closed when Bubblewrap is unavailable
-        except ValueError:
-            return ControlResult(True, False, "isolation_unavailable")
+        except ValueError as exc:
+            reason = str(exc) if str(exc).startswith(("secret_", "invalid_secret")) else "isolation_unavailable"
+            return ControlResult(True, False, reason)
         self.requests[request.attempt_id] = request
         self.sandboxes[request.attempt_id] = sandbox
         bridge = Bridge(self.connectors, grants, path, self.fence) if self.connectors else None
@@ -119,12 +135,14 @@ class AgentExecutor:
                                  "tool_calls": [{"call_id": c.call_id, "name": c.name, "arguments": c.arguments}
                                                 for c in turn.tool_calls]})
                 if not turn.tool_calls:
-                    return Outcome(OutcomeStatus.COMPLETED, "harness_completed", stdout=turn.text[: self.max_output])
+                    return Outcome(OutcomeStatus.COMPLETED, "harness_completed",
+                                   stdout=self.redaction.scrub(turn.text[: self.max_output]))
                 for call in turn.tool_calls:
                     try:
                         content = await tools.call(call.name, call.arguments)
                     except ToolError as exc:
                         content = json.dumps({"error": exc.code})
+                    content = self.redaction.scrub(content)  # a printed secret never reaches the model
                     messages.append({"role": "tool", "call_id": call.call_id, "name": call.name, "content": content})
             return Outcome(OutcomeStatus.PARTIAL, "harness_turn_limit")
         except PrefixMutation as exc:
