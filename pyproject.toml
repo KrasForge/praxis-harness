@@ -1,0 +1,40 @@
+[build-system]
+requires = ["hatchling==1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "praxis-harness"
+version = "0.1.0"
+description = "Fenced Praxis RemoteExecutor worker: Bubblewrap-confined agent runs with hard cancel"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+dependencies = [
+    "praxis-runtime",
+    "httpx>=0.28,<1",
+    "uvicorn>=0.34,<1",
+]
+
+[project.scripts]
+praxis-harness = "praxis_harness.cli:main"
+
+[tool.uv.sources]
+praxis-runtime = { git = "https://github.com/KrasForge/Praxis.git", rev = "04a430098cbb2050f850425be05e205d498ffd9c" }
+
+[dependency-groups]
+dev = ["pytest==9.0.3", "ruff==0.13.0", "mypy==1.18.1"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/praxis_harness"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+files = ["src"]

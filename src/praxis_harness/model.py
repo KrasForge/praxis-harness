@@ -1,0 +1,41 @@
+"""Provider-neutral model turn interface. Streaming provider adapters arrive with HARNESS-02."""
+
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+
+@dataclass(frozen=True)
+class ToolCall:
+    call_id: str
+    name: str
+    arguments: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class ModelTurn:
+    text: str = ""
+    tool_calls: tuple[ToolCall, ...] = ()
+    usage: dict[str, int] = field(default_factory=dict)
+
+
+class Model(Protocol):
+    """One assistant turn. Implementations must abort their in-flight request promptly when the
+    awaiting task is cancelled: hard cancel depends on it."""
+
+    async def complete(self, system: str, tools: list[dict[str, Any]],
+                       messages: list[dict[str, Any]]) -> ModelTurn: ...
+
+
+class ScriptedModel:
+    """Deterministic model for tests and dry runs: returns the given turns in order."""
+
+    def __init__(self, turns: list[ModelTurn]):
+        self.turns = list(turns)
+        self.calls: list[list[dict[str, Any]]] = []
+
+    async def complete(self, system: str, tools: list[dict[str, Any]],
+                       messages: list[dict[str, Any]]) -> ModelTurn:
+        self.calls.append(list(messages))
+        if not self.turns:
+            return ModelTurn(text="")
+        return self.turns.pop(0)
