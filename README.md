@@ -70,6 +70,14 @@ The model always sees the same 8 tools (587 tokens, cl100k): `workspace_exec`, `
 - **Lifetime:** if the parent's attempt ends first, the kernel cancels the child.
 - **Capacity:** the child is placed like any process, so give the worker a capacity of at least 2 for runs that delegate.
 
+## Secrets (PRAXIS-04)
+
+A process names secrets only by identifier; values stay on the worker. Configure `[secrets.bindings]` (the variable sandboxed commands see, mapped to a secret name) and `[secrets.sources]` (the secret name, mapped to the worker environment variable that holds the value).
+
+- **Granted only:** Praxis `WorkerSecrets` resolves a binding only when the kernel's grant view gives the process `secret:read` for that name. Ungranted bindings are never resolved.
+- **Sandbox only:** values go into the environment of `workspace_exec` commands, which otherwise see only `PATH`, `HOME`, `LANG` and `TMPDIR` and never the worker's own tokens.
+- **Scrubbed everywhere else:** they're removed from every tool result before it enters the transcript, and from outcomes and events before the worker journals or sends them.
+
 Not yet in this version:
 
 - **No checkpoint.** The executor advertises `cancel`, not `checkpoint`.

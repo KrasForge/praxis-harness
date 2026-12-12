@@ -13,7 +13,10 @@ from typing import Any
 from praxis.executors.protocol import ExecutionRequest
 from praxis.remote.asgi import WorkerApplication
 from praxis.remote.heartbeat import WorkerCapabilities
+from praxis.kernel.secrets import SecretProvider
+from praxis.observability.redaction import RedactionPolicy
 from praxis.remote.node import WorkerNode
+from praxis.remote.secrets import WorkerSecrets
 from praxis.remote.workers import Worker
 from praxis.storage.sqlite import SQLiteStore
 from praxis.transport.http import JSONTransport, TransportError
@@ -39,7 +42,8 @@ class HarnessWorker:
     def __init__(self, worker_id: str, data_dir: Path, registry: JSONTransport, kernel_token: str,
                  model_for: Callable[[ExecutionRequest], Model | None], *, capacity: int = 1, locality: str = "",
                  heartbeat_seconds: float = 5.0, lease_seconds: float = 30.0,
-                 clock: Callable[[], float] = time.monotonic, connectors: dict[str, Connector] | None = None):
+                 clock: Callable[[], float] = time.monotonic, connectors: dict[str, Connector] | None = None,
+                 secret_provider: SecretProvider | None = None, secret_bindings: dict[str, str] | None = None):
         if not kernel_token:
             raise ValueError("kernel_token_required")
         if not 0 < heartbeat_seconds < lease_seconds:
@@ -55,6 +59,9 @@ class HarnessWorker:
         self.lease_seconds = lease_seconds
         self.clock = clock
         self.connectors = dict(connectors or {})
+        self.redaction = RedactionPolicy()
+        self.secrets = WorkerSecrets(secret_provider, self.redaction) if secret_provider is not None else None
+        self.secret_bindings = dict(secret_bindings or {})
         self.incarnation = uuid.uuid4().hex
         self.sequence = 0
         self.renewed_at = 0.0
@@ -83,9 +90,11 @@ class HarnessWorker:
         self.worker = worker
         self.fence = Fence(worker.generation)
         workspaces = LocalWorkspaces(self.data_dir / "workspaces")
-        self.executor = AgentExecutor(workspaces, self.fence, self.model_for, connectors=self.connectors)
+        self.executor = AgentExecutor(workspaces, self.fence, self.model_for, connectors=self.connectors,
+                                      secret_bindings=self.secret_bindings, redaction=self.redaction)
         self.node = WorkerNode(worker, SQLiteStore(self.data_dir / "worker.db"), workspaces,
-                               {self.executor.name: self.executor}, self._authenticate)
+                               {self.executor.name: self.executor}, self._authenticate,
+                               secrets=self.secrets, redaction=self.redaction)
         self.renewed_at = self.clock()
         return worker
 

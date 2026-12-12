@@ -600,7 +600,7 @@ dev = [
 requires-dist = [
     { name = "httpx", specifier = ">=0.28,<1" },
     { name = "mcp", specifier = ">=1.20,<2" },
-    { name = "praxis-runtime", git = "https://github.com/KrasForge/Praxis.git?rev=3ff4d7d3a330e835c4d32dca41962f311f7e04e8" },
+    { name = "praxis-runtime", git = "https://github.com/KrasForge/Praxis.git?rev=f1fb360db9db0fe363b4ea617a131c7663fa5b2e" },
     { name = "uvicorn", specifier = ">=0.34,<1" },
 ]
 
@@ -615,7 +615,7 @@ dev = [
 [[package]]
 name = "praxis-runtime"
 version = "1.2.0"
-source = { git = "https://github.com/KrasForge/Praxis.git?rev=3ff4d7d3a330e835c4d32dca41962f311f7e04e8#3ff4d7d3a330e835c4d32dca41962f311f7e04e8" }
+source = { git = "https://github.com/KrasForge/Praxis.git?rev=f1fb360db9db0fe363b4ea617a131c7663fa5b2e#f1fb360db9db0fe363b4ea617a131c7663fa5b2e" }
 
 [[package]]
 name = "pycparser"

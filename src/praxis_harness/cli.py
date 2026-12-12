@@ -15,6 +15,7 @@ from praxis.transport.http import HTTPTransport
 from praxis_harness.bridge import Connector
 from praxis_harness.providers.registry import ProviderConfig, model_factory
 from praxis_harness.sandbox import Sandbox
+from praxis_harness.secrets import EnvironmentSecrets
 from praxis_harness.worker import HarnessWorker
 
 
@@ -37,6 +38,8 @@ class WorkerConfig:
     default_model: str | None = None
     providers: tuple[ProviderConfig, ...] = ()
     connectors: tuple[Connector, ...] = ()
+    secret_bindings: tuple[tuple[str, str], ...] = ()
+    secret_sources: tuple[tuple[str, str], ...] = ()
 
 
 def load_config(path: Path, environ: dict[str, str] | None = None) -> WorkerConfig:
@@ -64,11 +67,20 @@ def load_config(path: Path, environ: dict[str, str] | None = None) -> WorkerConf
             raise ValueError(f"mcp.{name}.bearer_env names an unset variable")
         command = tuple(entry.pop("command", ()))
         connectors.append(Connector(name, bearer=env.get(bearer_env) if bearer_env else None, command=command, **entry))
+    secrets_section = raw.pop("secrets", {})
+    bindings = dict(secrets_section.get("bindings", {}))
+    sources = dict(secrets_section.get("sources", {}))
+    if set(secrets_section) - {"bindings", "sources"}:
+        raise ValueError("secrets supports only bindings and sources")
+    for name in bindings.values():
+        if name not in sources or not env.get(sources[name]):
+            raise ValueError(f"secret {name} has no set source variable")
     unknown = set(raw) - {"worker_id", "data_dir", "registry_url", "capacity", "locality",
                           "heartbeat_seconds", "lease_seconds", "default_model"}
     if unknown:
         raise ValueError(f"unknown settings: {sorted(unknown)}")
     return WorkerConfig(data_dir=Path(raw.pop("data_dir")), **raw, **secrets, providers=tuple(providers), connectors=tuple(connectors),
+                        secret_bindings=tuple(sorted(bindings.items())), secret_sources=tuple(sorted(sources.items())),
                         **{k: server[k] for k in ("host", "port", "tls_certfile", "tls_keyfile", "tls_client_ca")
                            if k in server})
 
@@ -96,7 +108,9 @@ async def serve(config: WorkerConfig) -> None:
     worker = HarnessWorker(config.worker_id, config.data_dir, registry, config.kernel_token, models,
                            capacity=config.capacity, locality=config.locality,
                            heartbeat_seconds=config.heartbeat_seconds, lease_seconds=config.lease_seconds,
-                           connectors={c.name: c for c in config.connectors})
+                           connectors={c.name: c for c in config.connectors},
+                           secret_provider=EnvironmentSecrets(dict(config.secret_sources)) if config.secret_sources else None,
+                           secret_bindings=dict(config.secret_bindings))
     registered = await worker.register()
     print(f"registered {registered.worker_id} generation {registered.generation}", file=sys.stderr)
     worker.start_heartbeats()
