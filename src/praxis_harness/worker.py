@@ -19,6 +19,7 @@ from praxis.storage.sqlite import SQLiteStore
 from praxis.transport.http import JSONTransport, TransportError
 from praxis.workspaces.local import LocalWorkspaces
 
+from praxis_harness.bridge import Connector
 from praxis_harness.executor import AgentExecutor
 from praxis_harness.fence import Fence
 from praxis_harness.model import Model
@@ -38,7 +39,7 @@ class HarnessWorker:
     def __init__(self, worker_id: str, data_dir: Path, registry: JSONTransport, kernel_token: str,
                  model_for: Callable[[ExecutionRequest], Model | None], *, capacity: int = 1, locality: str = "",
                  heartbeat_seconds: float = 5.0, lease_seconds: float = 30.0,
-                 clock: Callable[[], float] = time.monotonic):
+                 clock: Callable[[], float] = time.monotonic, connectors: dict[str, Connector] | None = None):
         if not kernel_token:
             raise ValueError("kernel_token_required")
         if not 0 < heartbeat_seconds < lease_seconds:
@@ -53,6 +54,7 @@ class HarnessWorker:
         self.heartbeat_seconds = heartbeat_seconds
         self.lease_seconds = lease_seconds
         self.clock = clock
+        self.connectors = dict(connectors or {})
         self.incarnation = uuid.uuid4().hex
         self.sequence = 0
         self.renewed_at = 0.0
@@ -81,7 +83,7 @@ class HarnessWorker:
         self.worker = worker
         self.fence = Fence(worker.generation)
         workspaces = LocalWorkspaces(self.data_dir / "workspaces")
-        self.executor = AgentExecutor(workspaces, self.fence, self.model_for)
+        self.executor = AgentExecutor(workspaces, self.fence, self.model_for, connectors=self.connectors)
         self.node = WorkerNode(worker, SQLiteStore(self.data_dir / "worker.db"), workspaces,
                                {self.executor.name: self.executor}, self._authenticate)
         self.renewed_at = self.clock()

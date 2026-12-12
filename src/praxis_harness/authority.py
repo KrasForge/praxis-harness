@@ -1,0 +1,41 @@
+"""Reads the kernel-attached grant view (Praxis ``ExecutionRequest.authority_json``).
+
+Praxis has no MCP resource type, so a tool grant is an ``executor`` capability with action
+``execute`` and scope ``*`` (every tool), ``mcp:<server>`` (every tool of one server) or
+``mcp:<server>/<tool>`` (one tool). Praxis rejects partial wildcards, so there is no
+``mcp:<server>/*``. No view means no grants: everything optional stays closed.
+"""
+
+import json
+from dataclasses import dataclass, field
+from typing import Any
+
+
+@dataclass(frozen=True)
+class GrantView:
+    grants: tuple[dict[str, Any], ...] = field(default_factory=tuple)
+
+    @classmethod
+    def from_json(cls, raw: str | None) -> "GrantView":
+        if not raw:
+            return cls()
+        data = json.loads(raw)
+        if not isinstance(data, list) or not all(isinstance(g, dict) for g in data):
+            raise ValueError("invalid_authority_view")
+        return cls(tuple(data))
+
+    def _scopes(self, resource: str, action: str) -> set[str]:
+        return {str(g.get("scope")) for g in self.grants
+                if g.get("resource") == resource and action in (g.get("actions") or [])}
+
+    def allows_network(self) -> bool:
+        # Bubblewrap can only share the whole network, so only an unrestricted grant opens it.
+        return "*" in self._scopes("network", "connect")
+
+    def allows_tool(self, server: str, tool: str) -> bool:
+        scopes = self._scopes("executor", "execute")
+        return bool(scopes & {"*", f"mcp:{server}", f"mcp:{server}/{tool}"})
+
+    def allows_server(self, server: str) -> bool:
+        scopes = self._scopes("executor", "execute")
+        return "*" in scopes or any(s == f"mcp:{server}" or s.startswith(f"mcp:{server}/") for s in scopes)

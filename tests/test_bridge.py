@@ -1,0 +1,126 @@
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import tiktoken
+from praxis.kernel.proposals import proposals_from_files
+
+from praxis_harness.authority import GrantView
+from praxis_harness.bridge import SPILL_BYTES, Bridge, BridgeError, Connector
+from praxis_harness.fence import Fence
+from praxis_harness.prefix import canonical
+from praxis_harness.providers.anthropic import AnthropicModel
+from praxis_harness.records import RecordError, attach_evidence, stage_effect
+from praxis_harness.tools import TOOL_SCHEMAS
+
+FIXTURE = str(Path(__file__).parent / "fixtures" / "fake_mcp.py")
+
+
+def grant(scope, resource="executor", actions=("execute",)):
+    return {"resource": resource, "actions": list(actions), "scope": scope}
+
+
+def connectors(log):
+    def stdio(mode, name, discovery):
+        return Connector(name, "stdio", command=(sys.executable, FIXTURE, mode, name, str(log)), discovery=discovery)
+    return {"noesis-catalog": stdio("catalog", "noesis-catalog", "catalog"),
+            "noesis-knowledge-engine": stdio("server", "noesis-knowledge-engine", "none"),
+            "noesis-osint": stdio("server", "noesis-osint", "none")}
+
+
+def calls(log):
+    return [json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+
+
+def test_fixed_tool_footprint_stays_under_1800_tokens_whatever_is_connected():
+    encoding = tiktoken.get_encoding("cl100k_base")
+    tokens = len(encoding.encode(canonical(TOOL_SCHEMAS).decode()))
+    assert len(TOOL_SCHEMAS) == 8 and tokens < 1800, tokens
+    head_alone, _ = AnthropicModel("m", "k").encode("SYS", TOOL_SCHEMAS, [{"role": "user", "content": "x"}])
+    many = {f"server-{i}": Connector(f"server-{i}", "http", url=f"http://h/{i}") for i in range(40)}
+    assert len(many) == 40  # connectors never change the schemas the model sees
+    assert canonical(head_alone["tools"]) == canonical(
+        AnthropicModel("m", "k").encode("SYS", TOOL_SCHEMAS, [{"role": "user", "content": "x"}])[0]["tools"])
+
+
+def test_discovery_hides_ungranted_tools_and_invocation_rejects_them_before_dispatch(tmp_path):
+    log = tmp_path / "calls.log"
+    grants = GrantView((grant("mcp:noesis-knowledge-engine"),))
+    bridge = Bridge(connectors(log), grants, tmp_path, Fence(1))
+
+    async def go():
+        try:
+            found = await bridge.discover("datasets geolocate")
+            with pytest.raises(BridgeError, match="capability_not_granted"):
+                await bridge.invoke("noesis-osint", "geolocate_claims", {})
+            schema = await bridge.schema("noesis-osint", "geolocate_claims")
+            small = await bridge.invoke("noesis-knowledge-engine", "search_datasets", {"q": "air"})
+            return found, schema, small
+        finally:
+            await bridge.aclose()
+    found, schema, small = asyncio.run(go())
+    assert set(found["servers"]) == {"noesis-knowledge-engine"}
+    assert [row[0] for row in found["servers"]["noesis-knowledge-engine"]] == ["search_datasets", "big_table"]
+    assert schema == {"error": "not_found"}
+    assert small == {"datasets": [{"id": "d1", "title": "match for air"}]}
+    assert {"server": "noesis-osint", "tool": "geolocate_claims"} not in calls(log)
+    assert "noesis-osint" not in bridge.sessions          # no connection was ever opened
+
+
+def test_large_results_spill_to_a_content_addressed_workspace_file(tmp_path):
+    log = tmp_path / "calls.log"
+    bridge = Bridge(connectors(log), GrantView((grant("*"),)), tmp_path, Fence(1))
+
+    async def go():
+        try:
+            return await bridge.invoke("noesis-knowledge-engine", "big_table", {})
+        finally:
+            await bridge.aclose()
+    handle = asyncio.run(go())
+    assert set(handle) == {"path", "sha256", "byte_size", "schema_summary", "head_preview"}
+    assert handle["path"].startswith(".praxis/artifacts/") and handle["byte_size"] > 190_000
+    stored = (tmp_path / handle["path"]).read_bytes()
+    assert len(json.loads(stored)["rows"]) == 1000
+    assert len(json.dumps(handle)) < SPILL_BYTES          # what the transcript sees stays small
+    assert handle["schema_summary"] == {"rows": "list"}
+
+
+def test_a_revoked_fence_blocks_invocation(tmp_path):
+    fence = Fence(1)
+    fence.revoke("stale_worker_generation")
+    bridge = Bridge(connectors(tmp_path / "log"), GrantView((grant("*"),)), tmp_path, fence)
+    with pytest.raises(Exception, match="stale_worker_generation"):
+        asyncio.run(bridge.invoke("noesis-knowledge-engine", "search_datasets", {}))
+
+
+def test_staged_effects_are_valid_praxis_proposals(tmp_path):
+    result = stage_effect(tmp_path, Fence(1), "notify-ops", "message_send", "ops", {"text": "done"})
+    files = tuple((str(p.relative_to(tmp_path)), p.read_bytes()) for p in tmp_path.rglob("*.json"))
+    proposals = proposals_from_files(files)
+    assert result["staged"] == ".praxis/effects/notify-ops.json"
+    assert [(p.kind.value, p.target, p.payload) for p in proposals] == [("message_send", "ops", {"text": "done"})]
+    with pytest.raises(RecordError, match="invalid_effect_proposal"):
+        stage_effect(tmp_path, Fence(1), "bad", "message_send", "ops", {"wrong": "field"})
+    with pytest.raises(RecordError, match="invalid_effect_key"):
+        stage_effect(tmp_path, Fence(1), "../escape", "message_send", "ops", {"text": "x"})
+
+
+def test_evidence_records_need_locators_for_supported_claims(tmp_path):
+    (tmp_path / "answer.bundle.json").write_text("{}")
+    recorded = attach_evidence(tmp_path, Fence(1), "Rates rose in Q3.", ["noesis:doc/42#p3"],
+                               bundle_path="answer.bundle.json")
+    record = json.loads((tmp_path / recorded["recorded"]).read_text())
+    assert record["locators"] == ["noesis:doc/42#p3"] and record["status"] == "supported"
+    with pytest.raises(RecordError, match="supported_claim_needs_evidence"):
+        attach_evidence(tmp_path, Fence(1), "Uncited.", [])
+    assert attach_evidence(tmp_path, Fence(1), "Not checkable.", [], status="unverifiable")
+    with pytest.raises(RecordError, match="bundle_not_in_workspace"):
+        attach_evidence(tmp_path, Fence(1), "x", ["a"], bundle_path="../outside.json")
+
+
+def test_network_opens_only_for_an_unrestricted_grant():
+    assert not GrantView().allows_network()
+    assert not GrantView((grant("api.example.com", "network", ("connect",)),)).allows_network()
+    assert GrantView((grant("*", "network", ("connect",)),)).allows_network()

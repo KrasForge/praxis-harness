@@ -5,24 +5,50 @@ import json
 from pathlib import Path
 from typing import Any
 
+from praxis_harness.bridge import Bridge, BridgeError
 from praxis_harness.fence import Fence
+from praxis_harness.records import RecordError, attach_evidence, stage_effect
 from praxis_harness.sandbox import Sandbox
 
 MAX_READ = 256 * 1024
 MAX_WRITE = 4 * 1024 * 1024
 
+OBJ: dict[str, Any] = {"type": "object"}
+STR: dict[str, Any] = {"type": "string"}
+
+
+def _tool(name: str, description: str, required: list[str], properties: dict[str, Any]) -> dict[str, Any]:
+    return {"name": name, "description": description, "input_schema": {
+        "type": "object", "additionalProperties": False, "required": required, "properties": properties}}
+
+
+# The 8 fixed primitives. Frozen byte-for-byte for the whole run: never add, reorder or reword
+# at runtime (prompt-cache invariance). Downstream tools are reached through discovery instead.
 TOOL_SCHEMAS: list[dict[str, Any]] = [
-    {"name": "workspace_exec",
-     "description": "Run a command (argv) inside the sandboxed staging workspace. No network unless granted.",
-     "input_schema": {"type": "object", "additionalProperties": False, "required": ["argv"], "properties": {
-         "argv": {"type": "array", "items": {"type": "string"}, "minItems": 1},
-         "timeout_s": {"type": "number", "minimum": 1, "maximum": 600}}}},
-    {"name": "workspace_fs",
-     "description": "Read, write, hash or list files in the staging workspace (paths are workspace-relative).",
-     "input_schema": {"type": "object", "additionalProperties": False, "required": ["op", "path"], "properties": {
-         "op": {"type": "string", "enum": ["read", "write", "hash", "list"]},
-         "path": {"type": "string"},
-         "content": {"type": "string"}}}},
+    _tool("workspace_exec", "Run argv in the sandboxed staging workspace (no network unless granted).",
+          ["argv"], {"argv": {"type": "array", "items": STR, "minItems": 1},
+                     "timeout_s": {"type": "number", "minimum": 1, "maximum": 600}}),
+    _tool("workspace_fs", "Read, write, hash or list workspace files (relative paths).",
+          ["op", "path"], {"op": {"enum": ["read", "write", "hash", "list"]}, "path": STR, "content": STR}),
+    _tool("noesis_gateway", "Call an everyday Noesis tool: ask, search, claims, coverage, memory.",
+          ["tool"], {"tool": STR, "arguments": OBJ}),
+    _tool("discover_capabilities", "Find granted tools on connected servers by query; "
+          "with server and tool, return that tool's input schema.",
+          [], {"query": STR, "server": STR, "tool": STR}),
+    _tool("invoke_capability", "Call a granted tool found with discover_capabilities. "
+          "Results over 2 KiB come back as a workspace file handle.",
+          ["server", "tool"], {"server": STR, "tool": STR, "arguments": OBJ}),
+    _tool("attach_evidence", "Record a claim with exact citation locators and an optional evidence bundle path.",
+          ["statement", "locators"], {"statement": STR, "locators": {"type": "array", "items": STR},
+                                      "status": {"enum": ["supported", "partial", "unverifiable"]},
+                                      "bundle_path": STR}),
+    _tool("stage_effect", "Propose an external write (file_write, git_commit, message_send, artifact_publish); "
+          "it applies only after verification and approval.",
+          ["key", "kind", "target", "payload"], {"key": STR, "kind": STR, "target": STR, "payload": OBJ}),
+    _tool("delegate_subprocess", "Run a sub-task as a child process with narrower capabilities; "
+          "returns its verified summary and artifact paths.",
+          ["objective"], {"objective": STR, "inputs": OBJ, "capabilities": {"type": "array", "items": STR},
+                          "budget_fraction": {"type": "number", "exclusiveMinimum": 0, "maximum": 0.5}}),
 ]
 
 
@@ -33,18 +59,45 @@ class ToolError(ValueError):
 
 
 class WorkspaceTools:
-    def __init__(self, workspace: Path, sandbox: Sandbox, fence: Fence):
+    def __init__(self, workspace: Path, sandbox: Sandbox, fence: Fence, bridge: Bridge | None = None):
         self.workspace = workspace.resolve()
         self.sandbox = sandbox
         self.fence = fence
+        self.bridge = bridge
 
     async def call(self, name: str, arguments: dict[str, Any]) -> str:
         self.fence.check()
-        if name == "workspace_exec":
-            return await self._exec(arguments)
-        if name == "workspace_fs":
-            return self._fs(arguments)
+        try:
+            if name == "workspace_exec":
+                return await self._exec(arguments)
+            if name == "workspace_fs":
+                return self._fs(arguments)
+            if name == "attach_evidence":
+                return json.dumps(attach_evidence(self.workspace, self.fence, arguments.get("statement"),
+                                                  arguments.get("locators"), arguments.get("status", "supported"),
+                                                  arguments.get("bundle_path")))
+            if name == "stage_effect":
+                return json.dumps(stage_effect(self.workspace, self.fence, arguments.get("key"),
+                                               arguments.get("kind"), arguments.get("target"), arguments.get("payload")))
+            if name == "delegate_subprocess":
+                raise ToolError("delegation_unavailable")
+            if name in ("noesis_gateway", "discover_capabilities", "invoke_capability"):
+                return json.dumps(await self._bridge(name, arguments), ensure_ascii=False)
+        except (BridgeError, RecordError) as exc:
+            raise ToolError(exc.code) from None
         raise ToolError("unknown_tool")
+
+    async def _bridge(self, name: str, arguments: dict[str, Any]) -> Any:
+        if self.bridge is None:
+            raise ToolError("no_connected_servers")
+        if name == "noesis_gateway":
+            return await self.bridge.invoke("noesis", arguments.get("tool"), arguments.get("arguments", {}))
+        if name == "invoke_capability":
+            return await self.bridge.invoke(arguments.get("server"), arguments.get("tool"),
+                                            arguments.get("arguments", {}))
+        if arguments.get("server") is not None or arguments.get("tool") is not None:
+            return await self.bridge.schema(str(arguments.get("server")), str(arguments.get("tool")))
+        return await self.bridge.discover(arguments.get("query", ""))
 
     async def _exec(self, arguments: dict[str, Any]) -> str:
         argv = arguments.get("argv")
