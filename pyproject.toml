@@ -29,6 +29,7 @@ packages = ["src/praxis_harness"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["live: calls a real model provider (opt-in)"]
 
 [tool.ruff]
 target-version = "py311"

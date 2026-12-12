@@ -13,6 +13,7 @@ from praxis.workspaces.protocol import WorkspaceHandle
 
 from praxis_harness.fence import Fence, FenceRevoked
 from praxis_harness.model import Model
+from praxis_harness.prefix import PrefixMutation
 from praxis_harness.sandbox import Sandbox
 from praxis_harness.tools import TOOL_SCHEMAS, ToolError, WorkspaceTools
 
@@ -52,6 +53,7 @@ class AgentExecutor:
         self.tasks: dict[str, asyncio.Task[Outcome]] = {}
         self.sandboxes: dict[str, Sandbox] = {}
         self.cancelled: set[str] = set()
+        self.usage: dict[str, list[dict[str, int]]] = {}
         fence.on_revoke(self._revoked)
 
     @property
@@ -89,6 +91,7 @@ class AgentExecutor:
             for _ in range(self.max_turns):
                 self.fence.check()
                 turn = await model.complete(SYSTEM_PROMPT, TOOL_SCHEMAS, messages)
+                self.usage.setdefault(request.attempt_id, []).append(dict(turn.usage))
                 messages.append({"role": "assistant", "content": turn.text,
                                  "tool_calls": [{"call_id": c.call_id, "name": c.name, "arguments": c.arguments}
                                                 for c in turn.tool_calls]})
@@ -101,6 +104,9 @@ class AgentExecutor:
                         content = json.dumps({"error": exc.code})
                     messages.append({"role": "tool", "call_id": call.call_id, "name": call.name, "content": content})
             return Outcome(OutcomeStatus.PARTIAL, "harness_turn_limit")
+        except PrefixMutation as exc:
+            tools.sandbox.kill_all()
+            return Outcome(OutcomeStatus.FAILED, "prompt_prefix_mutated", stderr=exc.where)
         except FenceRevoked as exc:
             return Outcome(OutcomeStatus.PARTIAL, "worker_fenced", stderr=exc.reason)
         except asyncio.CancelledError:
@@ -111,6 +117,14 @@ class AgentExecutor:
         except Exception:
             tools.sandbox.kill_all()
             return Outcome(OutcomeStatus.UNAVAILABLE, "harness_model_error", retryable=True)
+
+    def cache_summary(self, attempt_id: str) -> dict[str, int]:
+        """Summed provider usage for an attempt, in the four normalized keys."""
+        total: dict[str, int] = {}
+        for usage in self.usage.get(attempt_id, []):
+            for key, value in usage.items():
+                total[key] = total.get(key, 0) + value
+        return total
 
     async def collect_result(self, attempt_id: str) -> Outcome:
         task = self.tasks.get(attempt_id)
